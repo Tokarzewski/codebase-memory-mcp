@@ -1,0 +1,47 @@
+# Fork-only quick gate: gives every push to main a test verdict.
+# pr.yml (the full multi-platform gate) runs on pull requests only, so main had
+# no check of its own. This runs the static contracts plus a core set of C suites
+# on one ubuntu leg, through the canonical scripts/test.sh.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    # A cold (ASan) build of the test runner takes most of this; ccache makes later runs short.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev ccache
+
+      - name: Compiler cache (content-verified)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-tests-ubuntu-gcc-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            ccache-tests-ubuntu-gcc-${{ github.ref }}-
+            ccache-tests-ubuntu-gcc-
+
+      - name: Static contracts
+        run: scripts/test.sh --contracts-only
+
+      - name: Core suites
+        run: scripts/test.sh --suites "arena hash_table dyn_array str_intern str_util extraction store_nodes store_edges store_search cypher mcp language discover pipeline"
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1500M
