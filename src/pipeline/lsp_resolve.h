@@ -27,6 +27,7 @@
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/constants.h"
 #include "pipeline/pipeline.h" /* cbm_registry_unique_field_qn, cbm_resolution_t */
+#include "service_patterns.h"  /* cbm_service_pattern_match for cbm_pipeline_service_name */
 
 #include <ctype.h>
 #include <stdio.h>
@@ -222,6 +223,24 @@ static inline bool cbm_pipeline_node_is_callable_target(const cbm_gbuf_node_t *n
            strcmp(node->label, "Constructor") == 0 || strcmp(node->label, "Class") == 0;
 }
 
+/* The Kotlin resolver claims a property READ on a typed receiver with an exact
+ * row (lsp_kt_property_ref) so that the raw-name fallback cannot borrow a
+ * same-named function. That row names a property, never a function value. Its
+ * QN is not always materialized under that spelling (a property of a nested
+ * class); the graph lookup then finds nothing, or its unique-callable step
+ * picks a same-named function elsewhere (#1555: okhttp `server.webSocket` -> a
+ * test function `webSocket`, a fabricated CALL_REFERENCE). Such a row is not
+ * admissible: the caller falls back by name, restricted to non-callable
+ * targets, which binds the property's own node as before the receiver was
+ * typed and can never borrow a function. */
+static inline bool cbm_pipeline_reference_target_admissible(const CBMResolvedCall *ref,
+                                                            const cbm_gbuf_node_t *tgt) {
+    if (!ref || !ref->strategy || strcmp(ref->strategy, "lsp_kt_property_ref") != 0) {
+        return true;
+    }
+    return tgt && !cbm_pipeline_node_is_callable_target(tgt);
+}
+
 static inline int cbm_pipeline_qn_class_method_tail_eq(const char *qn, const char *tail) {
     const char *qt = cbm_pipeline_qn_class_method_tail(qn);
     return qt && tail && strcmp(qt, tail) == 0;
@@ -333,6 +352,34 @@ static inline int cbm_pipeline_invocation_site_rank(const CBMResolvedCall *resol
     return call->requires_lsp_resolution || call->source_origin != resolved->source_origin ? 0 : 1;
 }
 
+/* A resolver row that proves the call's receiver is a type OUTSIDE the project:
+ * PHP `$r->m()` / `R::m()` where `R` is imported from a vendor namespace
+ * (#1186). When its target has no graph node, it rules out every name-only
+ * fallback: the method of a vendor class is not a same-named project method. */
+static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *resolved) {
+    return resolved && resolved->strategy &&
+           strcmp(resolved->strategy, "php_external_receiver") == 0;
+}
+
+/* The service-pattern name of a call: its callee text, or, when that names no
+ * service and the LSP proved the receiver a vendor class, the vendor method
+ * (`GuzzleClient::get` -> `GuzzleHttp.Client.get`). The extractor names a
+ * scoped call by its method alone, and such a call never reaches the
+ * registry, so the vendor class is its only service evidence (#1186). */
+static inline const char *cbm_pipeline_service_name(const CBMCall *call,
+                                                    const CBMResolvedCall *external,
+                                                    cbm_svc_kind_t *kind) {
+    *kind = cbm_service_pattern_match(call->callee_name);
+    if (*kind == CBM_SVC_NONE && cbm_pipeline_lsp_external_receiver(external) &&
+        external->callee_qn && external->callee_qn[0]) {
+        *kind = cbm_service_pattern_match(external->callee_qn);
+        if (*kind != CBM_SVC_NONE) {
+            return external->callee_qn;
+        }
+    }
+    return call->callee_name;
+}
+
 static inline bool cbm_pipeline_invocation_reason_join_strategy(const char *strategy) {
     return strategy &&
            (strcmp(strategy, "lsp_func_ptr") == 0 || strcmp(strategy, "lsp_callable_alias") == 0 ||
@@ -341,6 +388,7 @@ static inline bool cbm_pipeline_invocation_reason_join_strategy(const char *stra
             strcmp(strategy, "lsp_method_ref_ctor_synth") == 0 ||
             strcmp(strategy, "lsp_dict_dispatch") == 0 ||
             strcmp(strategy, "lsp_import_alias") == 0 ||
+            strcmp(strategy, "lsp_constructor_init") == 0 ||
             strcmp(strategy, "php_method_dynamic") == 0);
 }
 
@@ -367,6 +415,117 @@ static inline bool cbm_pipeline_invocation_leaf_matches(const CBMResolvedCall *r
            call_leaf && strcmp(cbm_lsp_bare_segment(resolved->reason), call_leaf) == 0;
 }
 
+/* #606: a sub-floor `php_method_typed_unindexed` row still proves the receiver
+ * is not a project class, so a weak short-name fallback must not bind it. A
+ * project class with the same simple name keeps the fallback, since the PHP
+ * LSP does not follow every cross-file type.
+ *
+ * The check is three questions, asked by the scan below and by the per-file
+ * index (cbm_pipeline_lsp_index_php_receiver_unindexed) in the same words. */
+
+/* Rows read by a per-call scan of a file's engine rows (this check's and the
+ * matcher's below), counted inside the scan, whoever asks. */
+extern _Atomic uint64_t g_lsp_scan_rows; /* defined in pass_parallel.c */
+
+/* Can this row answer the check at all: an unindexed-receiver row whose callee
+ * names a class and a method. */
+static inline bool cbm_pipeline_php_unindexed_row(const CBMResolvedCall *rc) {
+    if (!rc || rc->kind != CBM_RESOLVED_INVOCATION || !rc->caller_qn || !rc->callee_qn ||
+        !rc->strategy || strcmp(rc->strategy, "php_method_typed_unindexed") != 0) {
+        return false;
+    }
+    const char *method_dot = strrchr(rc->callee_qn, '.');
+    return method_dot && method_dot != rc->callee_qn &&
+           (size_t)(method_dot - rc->callee_qn) < (size_t)CBM_SZ_512;
+}
+
+/* Is such a row this call's: the same caller, the same occurrence (or the
+ * legacy join) and the same leaf. */
+static inline bool cbm_pipeline_php_unindexed_row_is_for(const CBMResolvedCall *rc,
+                                                         const CBMCall *call) {
+    if (strcmp(rc->caller_qn, call->enclosing_func_qn) != 0) {
+        return false;
+    }
+    int site_rank = cbm_pipeline_invocation_site_rank(rc, call);
+    return site_rank != 0 && cbm_pipeline_invocation_leaf_matches(rc, call, site_rank);
+}
+
+/* The row's verdict: its receiver class is no type of the project. */
+static inline bool cbm_pipeline_php_unindexed_row_verdict(const CBMResolvedCall *rc,
+                                                          const cbm_registry_t *registry) {
+    char class_qn[CBM_SZ_512];
+    size_t class_len = (size_t)(strrchr(rc->callee_qn, '.') - rc->callee_qn);
+    memcpy(class_qn, rc->callee_qn, class_len);
+    class_qn[class_len] = '\0';
+    return !cbm_registry_has_type_named(registry, cbm_lsp_bare_segment(class_qn));
+}
+
+/* The first such row of the file, in array order, decides. */
+static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCallArray *arr,
+                                                            const CBMCall *call,
+                                                            const cbm_registry_t *registry) {
+    if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
+        return false;
+    }
+    atomic_fetch_add_explicit(&g_lsp_scan_rows, (uint64_t)arr->count, memory_order_relaxed);
+    for (int i = 0; i < arr->count; i++) {
+        const CBMResolvedCall *rc = &arr->items[i];
+        if (cbm_pipeline_php_unindexed_row(rc) && cbm_pipeline_php_unindexed_row_is_for(rc, call)) {
+            return cbm_pipeline_php_unindexed_row_verdict(rc, registry);
+        }
+    }
+    return false;
+}
+
+/* The matcher's row tests, asked by its scan below and by the per-file index
+ * (cbm_pipeline_lsp_index_find, pass_parallel.c) in the same words. */
+
+/* Can this row answer a call at all: an invocation row with both names, at or
+ * above the confidence floor. */
+static inline bool cbm_pipeline_invocation_row(const CBMResolvedCall *rc) {
+    return rc->kind == CBM_RESOLVED_INVOCATION && rc->caller_qn && rc->callee_qn &&
+           !(rc->confidence < CBM_LSP_CONFIDENCE_FLOOR);
+}
+
+/* The tail phase's caller test (JVM callers only): the row's caller and the
+ * call's caller share their Class.method tail, or, for a row at the call's
+ * exact occurrence, their bare last segment (Kotlin's package-against-file
+ * owner names of a top-level function). */
+static inline bool cbm_pipeline_invocation_tail_caller_matches(const CBMResolvedCall *rc,
+                                                               const CBMCall *call,
+                                                               const char *call_tail,
+                                                               int site_rank) {
+    if (call_tail && cbm_pipeline_qn_class_method_tail_eq(rc->caller_qn, call_tail)) {
+        return true;
+    }
+    if (site_rank != 2) {
+        return false;
+    }
+    const char *resolved_caller = cbm_lsp_bare_segment(rc->caller_qn);
+    const char *source_caller = cbm_lsp_bare_segment(call->enclosing_func_qn);
+    return resolved_caller && source_caller && strcmp(resolved_caller, source_caller) == 0;
+}
+
+/* One more row of the same rank for a best-row choice: the first row stays
+ * unless a later one names the same target with a higher confidence; a row
+ * with a different target makes the choice ambiguous for good. */
+static inline void cbm_pipeline_invocation_fold(const CBMResolvedCall **best, bool *ambiguous,
+                                                const CBMResolvedCall *rc, const cbm_gbuf_t *gbuf,
+                                                const char *project_name, bool allow_tail_match) {
+    if (!*best) {
+        *best = rc;
+        return;
+    }
+    if (!cbm_pipeline_invocation_targets_equal((*best)->callee_qn, rc->callee_qn, gbuf,
+                                               project_name, allow_tail_match)) {
+        *ambiguous = true;
+        return;
+    }
+    if (rc->confidence > (*best)->confidence) {
+        *best = rc;
+    }
+}
+
 /* Look up the highest-confidence LSP-resolved call entry whose caller QN
  * matches the textual call's enclosing function and whose callee QN
  * short-name matches the textual callee. Returns a pointer into `arr`
@@ -386,7 +545,13 @@ static inline bool cbm_pipeline_invocation_leaf_matches(const CBMResolvedCall *r
  * bare last segment by cbm_lsp_bare_segment before matching.
  *
  * The pointer returned aliases into `arr` and stays valid as long as the
- * underlying CBMFileResult is alive. */
+ * underlying CBMFileResult is alive.
+ *
+ * This reads every row of the file for one call. Both resolvers ask through
+ * the per-file index (cbm_pipeline_lsp_index_find, pass_parallel.c), which
+ * comes here only where the index may not hold the answer; g_lsp_scan_rows
+ * counts the rows read here, whoever asks. */
+
 static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution_in_graph(
     const CBMResolvedCallArray *arr, const CBMCall *call, bool allow_tail_match,
     const cbm_gbuf_t *gbuf, const char *project_name) {
@@ -396,19 +561,14 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution_in_graph(
     if (!call->enclosing_func_qn || !call->callee_name) {
         return NULL;
     }
+    atomic_fetch_add_explicit(&g_lsp_scan_rows, (uint64_t)arr->count, memory_order_relaxed);
 
     const CBMResolvedCall *best_exact_caller = NULL;
     int best_exact_caller_rank = 0;
     bool exact_caller_ambiguous = false;
     for (int i = 0; i < arr->count; i++) {
         const CBMResolvedCall *rc = &arr->items[i];
-        if (rc->kind != CBM_RESOLVED_INVOCATION) {
-            continue;
-        }
-        if (!rc->caller_qn || !rc->callee_qn) {
-            continue;
-        }
-        if (rc->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
+        if (!cbm_pipeline_invocation_row(rc)) {
             continue;
         }
         if (strcmp(rc->caller_qn, call->enclosing_func_qn) != 0) {
@@ -444,6 +604,7 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution_in_graph(
     }
 
     const char *call_tail = cbm_pipeline_qn_class_method_tail(call->enclosing_func_qn);
+    atomic_fetch_add_explicit(&g_lsp_scan_rows, (uint64_t)arr->count, memory_order_relaxed);
 
     const CBMResolvedCall *best_tail_exact = NULL;
     const CBMResolvedCall *best_tail_legacy = NULL;
@@ -451,45 +612,21 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution_in_graph(
     bool tail_legacy_ambiguous = false;
     for (int i = 0; i < arr->count; i++) {
         const CBMResolvedCall *rc = &arr->items[i];
-        if (rc->kind != CBM_RESOLVED_INVOCATION) {
-            continue;
-        }
-        if (!rc->caller_qn || !rc->callee_qn) {
-            continue;
-        }
-        if (rc->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
+        if (!cbm_pipeline_invocation_row(rc)) {
             continue;
         }
         int site_rank = cbm_pipeline_invocation_site_rank(rc, call);
         if (site_rank == 0) {
             continue;
         }
-        bool caller_matches =
-            call_tail && cbm_pipeline_qn_class_method_tail_eq(rc->caller_qn, call_tail);
-        if (!caller_matches && site_rank == 2) {
-            const char *resolved_caller = cbm_lsp_bare_segment(rc->caller_qn);
-            const char *source_caller = cbm_lsp_bare_segment(call->enclosing_func_qn);
-            caller_matches =
-                resolved_caller && source_caller && strcmp(resolved_caller, source_caller) == 0;
-        }
-        if (!caller_matches || !cbm_pipeline_invocation_leaf_matches(rc, call, site_rank)) {
+        if (!cbm_pipeline_invocation_tail_caller_matches(rc, call, call_tail, site_rank) ||
+            !cbm_pipeline_invocation_leaf_matches(rc, call, site_rank)) {
             continue;
         }
-
-        const CBMResolvedCall **best = site_rank == 2 ? &best_tail_exact : &best_tail_legacy;
-        bool *ambiguous = site_rank == 2 ? &tail_exact_ambiguous : &tail_legacy_ambiguous;
-        if (!*best) {
-            *best = rc;
-            continue;
-        }
-        if (!cbm_pipeline_invocation_targets_equal((*best)->callee_qn, rc->callee_qn, gbuf,
-                                                   project_name, allow_tail_match)) {
-            *ambiguous = true;
-            continue;
-        }
-        if (rc->confidence > (*best)->confidence) {
-            *best = rc;
-        }
+        cbm_pipeline_invocation_fold(site_rank == 2 ? &best_tail_exact : &best_tail_legacy,
+                                     site_rank == 2 ? &tail_exact_ambiguous
+                                                    : &tail_legacy_ambiguous,
+                                     rc, gbuf, project_name, allow_tail_match);
     }
     if (best_tail_exact) {
         return tail_exact_ambiguous ? NULL : best_tail_exact;
@@ -549,6 +686,18 @@ static inline bool cbm_pipeline_kotlin_external_target(CBMLanguage lang, const c
     return strncmp(callee_qn, "kotlin.", strlen("kotlin.")) == 0 ||
            strncmp(callee_qn, "java.", strlen("java.")) == 0 ||
            strncmp(callee_qn, "javax.", strlen("javax.")) == 0;
+}
+
+/* Java: the LSP typed the receiver as a type OUTSIDE the project (a JDK or
+ * library class, `lsp_external`), so the callee is `java.util.Optional.map`
+ * and no project method. Without this gate the tail/unique-leaf node policy
+ * and then the textual registry bound such a call to whatever project method
+ * shares the leaf (`Optional.map` -> `Filters.map`). Such a call gets no
+ * CALLS edge, as #2053 does for Rust. Pure; unit-tested. */
+static inline bool cbm_pipeline_java_external_target(CBMLanguage lang, const CBMResolvedCall *lsp) {
+    return lang == CBM_LANG_JAVA && lsp && lsp->strategy &&
+           strcmp(lsp->strategy, "lsp_external") == 0 && lsp->callee_qn &&
+           strchr(lsp->callee_qn, '.') != NULL;
 }
 
 /* Rust (#2053): true when the Rust LSP positively resolved a call to a
@@ -1132,23 +1281,38 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_target_node_policy(
     if (direct) {
         return direct;
     }
-    if (project_name && project_name[0]) {
-        size_t proj_len = strlen(project_name);
-        if (!(strncmp(callee_qn, project_name, proj_len) == 0 && callee_qn[proj_len] == '.')) {
-            size_t callee_len = strlen(callee_qn);
-            if (proj_len <= SIZE_MAX - callee_len - 2U) {
-                size_t prefixed_len = proj_len + 1U + callee_len;
-                char *prefixed_qn = (char *)malloc(prefixed_len + 1U);
-                if (prefixed_qn) {
-                    memcpy(prefixed_qn, project_name, proj_len);
-                    prefixed_qn[proj_len] = '.';
-                    memcpy(prefixed_qn + proj_len + 1U, callee_qn, callee_len + 1U);
-                    const cbm_gbuf_node_t *prefixed = cbm_gbuf_find_by_qn(gbuf, prefixed_qn);
-                    free(prefixed_qn);
-                    if (prefixed) {
-                        return prefixed;
-                    }
+    /* Exact retries, in tie-rule order (CBM_MACRO_QN_SUFFIX): the definition
+     * first -- the QN as given, then with the project prefix -- and only when
+     * neither names a node the C-preprocessor macro of that name, in the same
+     * two spellings. The macro case is a prototype the C resolver knows whose
+     * only node in the graph is its rename macro (`extern T f(...);` plus
+     * `#define f f_v2`). One buffer, "<project>.<callee_qn>#macro", serves all
+     * three retries. */
+    size_t proj_len = (project_name && project_name[0]) ? strlen(project_name) : 0;
+    size_t callee_len = strlen(callee_qn);
+    size_t suffix_len = sizeof(CBM_MACRO_QN_SUFFIX) - 1U;
+    bool add_prefix = proj_len > 0 && !(strncmp(callee_qn, project_name, proj_len) == 0 &&
+                                        callee_qn[proj_len] == '.');
+    if (proj_len <= SIZE_MAX - callee_len - suffix_len - 2U) {
+        char *buf = (char *)malloc(proj_len + 1U + callee_len + suffix_len + 1U);
+        if (buf) {
+            char *own = buf + proj_len + 1U; /* callee_qn inside the buffer */
+            if (proj_len > 0) {
+                memcpy(buf, project_name, proj_len);
+            }
+            buf[proj_len] = '.';
+            memcpy(own, callee_qn, callee_len + 1U);
+            const cbm_gbuf_node_t *hit = add_prefix ? cbm_gbuf_find_by_qn(gbuf, buf) : NULL;
+            if (!hit) {
+                memcpy(own + callee_len, CBM_MACRO_QN_SUFFIX, suffix_len + 1U);
+                hit = cbm_gbuf_find_by_qn(gbuf, own);
+                if (!hit && add_prefix) {
+                    hit = cbm_gbuf_find_by_qn(gbuf, buf);
                 }
+            }
+            free(buf);
+            if (hit) {
+                return hit;
             }
         }
     }
@@ -1182,10 +1346,18 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_target_node_policy(
         if (strcmp(cand->label, "Function") != 0 && strcmp(cand->label, "Method") != 0) {
             continue;
         }
-        if (!unique_callable) {
-            unique_callable = cand;
-        } else if (unique_callable->id != cand->id) {
-            callable_ambiguous = true;
+        /* A generated member (a Java record's implicit accessor) is registered
+         * by qualified name only: it joins through its owner's Class.method
+         * tail below, never on its leaf name alone -- `Objects.nonNull(x)` is
+         * no call of some record's nonNull(). Nor does it make a same-named
+         * callable ambiguous: the leaf fallback sees the graph as if it were
+         * not there. */
+        if (!cbm_node_props_generated(cand->properties_json)) {
+            if (!unique_callable) {
+                unique_callable = cand;
+            } else if (unique_callable->id != cand->id) {
+                callable_ambiguous = true;
+            }
         }
         if (!cbm_pipeline_qn_class_method_tail_eq(cand->qualified_name, callee_tail)) {
             continue;
