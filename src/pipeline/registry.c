@@ -1048,6 +1048,17 @@ bool cbm_weak_local_binding_guard_lang(CBMLanguage lang) {
            lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS;
 }
 
+bool cbm_suppress_other_class_call(CBMLanguage lang, const char *callee_name,
+                                   const char *target_qn) {
+    if (lang != CBM_LANG_SMALI || !callee_name || !target_qn) {
+        return false;
+    }
+    size_t callee_len = strlen(callee_name);
+    size_t target_len = strlen(target_qn);
+    return target_len <= callee_len || target_qn[target_len - callee_len - 1] != '.' ||
+           strcmp(target_qn + target_len - callee_len, callee_name) != 0;
+}
+
 /* A module specifier that names a path inside the indexed tree ("./x", "../x",
  * "/abs/x", and on Windows "C:\x", "C:/x", "\\server\share\x") rather than an
  * external package. Package specifiers are everything else — "drizzle-orm",

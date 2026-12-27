@@ -1566,14 +1566,104 @@ static char *extract_llvm_callee(CBMArena *a, TSNode node, const char *source, c
     if (ts_node_is_null(callee)) {
         return NULL;
     }
+    /* The sigil stays: a definition is stored under it (`@inner`), and without
+     * it no call found its function. */
     char *t = first_leaf_identifier(a, callee, source);
-    if (!t) {
-        t = cbm_node_text(a, callee, source);
+    return t ? t : cbm_node_text(a, callee, source);
+}
+
+/* GAS: the target of a call instruction (x86, ARM, RISC-V, MIPS, m68k, s390).
+ * An indirect call (`call *%rax`) names no function. */
+static TSNode assembly_call_target(CBMArena *a, TSNode node, const char *source) {
+    static const char *const mnemonics[] = {"call", "callq", "calll", "bl",    "blx",
+                                            "jal",  "jsr",   "bsr",   "brasl", NULL};
+    TSNode kind = ts_node_child_by_field_name(node, TS_FIELD("kind"));
+    char *mnemonic = ts_node_is_null(kind) ? NULL : cbm_node_text(a, kind, source);
+    bool calls = false;
+    for (int i = 0; mnemonic && mnemonics[i] && !calls; i++) {
+        calls = strcasecmp(mnemonic, mnemonics[i]) == 0;
     }
-    if (t && (t[0] == '@' || t[0] == '%')) {
-        return t + 1;
+    uint32_t count = ts_node_named_child_count(node);
+    if (!calls || count < 2) {
+        return (TSNode){0};
     }
-    return t;
+    /* `jal ra, f` and `brasl %r14, f` name the link register first */
+    TSNode target = ts_node_named_child(node, count - 1);
+    /* `call puts@PLT`: the grammar reads `puts`, an error for `@`, `PLT` */
+    for (uint32_t i = 2; i < count; i++) {
+        TSNode at = ts_node_named_child(node, i);
+        if (ts_node_is_error(at) && source[ts_node_start_byte(at)] == '@') {
+            target = ts_node_named_child(node, i - 1);
+            break;
+        }
+    }
+    return strcmp(ts_node_type(target), "ident") == 0 ? target : (TSNode){0};
+}
+
+static char *extract_assembly_callee(CBMArena *a, TSNode node, const char *source) {
+    TSNode target = assembly_call_target(a, node, source);
+    char *name = ts_node_is_null(target) ? NULL : cbm_node_text(a, target, source);
+    if (!name || !(isalpha((unsigned char)name[0]) || name[0] == '_')) {
+        return NULL;
+    }
+    char *at = strchr(name, '@'); /* `puts@PLT` */
+    return at ? cbm_arena_strndup(a, name, (size_t)(at - name)) : name;
+}
+
+/* Smali: `invoke-static {p0}, Lcom/app/Main;->helper(I)I` is an expression whose
+ * body names class and method. The class path is the file's path, so the callee
+ * is written as the definition is stored: `com.app.Main.helper`. */
+static char *extract_smali_callee(CBMArena *a, TSNode node, const char *source) {
+    TSNode opcode = cbm_find_child_by_kind(node, "opcode");
+    char *op = ts_node_is_null(opcode) ? NULL : cbm_node_text(a, opcode, source);
+    if (!op || strncmp(op, "invoke-", sizeof("invoke-") - 1) != 0) {
+        return NULL;
+    }
+    TSNode body = cbm_find_child_by_kind(node, "body");
+    TSNode full =
+        ts_node_is_null(body) ? body : cbm_find_child_by_kind(body, "full_method_signature");
+    if (ts_node_is_null(full)) {
+        return NULL;
+    }
+    TSNode class_id = cbm_find_child_by_kind(full, "class_identifier");
+    TSNode signature = cbm_find_child_by_kind(full, "method_signature");
+    TSNode method = ts_node_is_null(signature)
+                        ? signature
+                        : cbm_find_child_by_kind(signature, "method_identifier");
+    if (ts_node_is_null(class_id) || ts_node_is_null(method)) {
+        return NULL;
+    }
+    char *path = cbm_node_text(a, class_id, source);
+    size_t length = path ? strlen(path) : 0;
+    if (length < 3 || path[0] != 'L' || path[length - 1] != ';') {
+        return NULL;
+    }
+    char *class_name = cbm_arena_strndup(a, path + 1, length - 2);
+    for (char *c = class_name; c && *c; c++) {
+        if (*c == '/') {
+            *c = '.';
+        }
+    }
+    return cbm_arena_sprintf(a, "%s.%s", class_name, cbm_node_text(a, method, source));
+}
+
+/* Janet: `(helper x)`. A definition form is none, and neither is what a quote
+ * holds or the head `(` of a special form that is no symbol. */
+static char *extract_janet_callee(CBMArena *a, TSNode node, const char *source) {
+    if (strcmp(ts_node_type(node), "par_tup_lit") != 0 || ts_node_named_child_count(node) == 0 ||
+        cbm_janet_def_name(a, node, source, NULL)) {
+        return NULL;
+    }
+    TSNode head = ts_node_named_child(node, 0);
+    if (strcmp(ts_node_type(head), "sym_lit") != 0) {
+        return NULL;
+    }
+    for (TSNode up = ts_node_parent(node); !ts_node_is_null(up); up = ts_node_parent(up)) {
+        if (strcmp(ts_node_type(up), "quote_lit") == 0) {
+            return NULL;
+        }
+    }
+    return cbm_node_text(a, head, source);
 }
 
 // FunC: a `function_application` carries the callee on its `function:` field.
@@ -2691,6 +2781,15 @@ static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *
         if (c) {
             return c;
         }
+    }
+    if (lang == CBM_LANG_ASSEMBLY) {
+        return extract_assembly_callee(a, node, source);
+    }
+    if (lang == CBM_LANG_SMALI) {
+        return extract_smali_callee(a, node, source);
+    }
+    if (lang == CBM_LANG_JANET) {
+        return extract_janet_callee(a, node, source);
     }
     if (lang == CBM_LANG_LLVM_IR) {
         char *c = extract_llvm_callee(a, node, source, nk);

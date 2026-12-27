@@ -586,6 +586,11 @@ bool cbm_weak_member_unique_name_exempt(bool is_python, bool receiver_is_self_at
  * cannot diverge. Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_weak_local_binding_call(bool enabled, bool callee_is_locally_bound,
                                           const char *strategy);
+
+/* Smali names the class of every call: a method of that name in any other class,
+ * found by its short name, is not the target. */
+bool cbm_suppress_other_class_call(CBMLanguage lang, const char *callee_name,
+                                   const char *target_qn);
 /* The languages whose CBMCall.callee_is_locally_bound the guard reads: Python
  * (a parameter) and JS/TS/TSX/ArkTS (a parameter, or a local that names no
  * definition). Dart sets the flag for its site hook only. Pure; unit-tested in

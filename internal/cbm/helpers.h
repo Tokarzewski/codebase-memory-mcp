@@ -499,4 +499,8 @@ char *cbm_fqn_folder(CBMArena *a, const char *project, const char *rel_dir);
  * shape that server-side route paths already use. NULL when empty/oversized. */
 const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *source);
 
+/* The name a Janet definition form (`(defn name ...)`) defines, or NULL when the
+ * form is no definition. `head_out`, when given, gets the head (`defn`). */
+char *cbm_janet_def_name(CBMArena *a, TSNode node, const char *source, char **head_out);
+
 #endif // CBM_HELPERS_H

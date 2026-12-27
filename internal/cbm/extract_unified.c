@@ -1239,6 +1239,10 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
         ctx->language == CBM_LANG_RACKET || ctx->language == CBM_LANG_CHIALISP) {
         return compute_lisp_func_qn(ctx, node);
     }
+    if (ctx->language == CBM_LANG_JANET) {
+        const char *name = cbm_janet_def_name(ctx->arena, node, ctx->source, NULL);
+        return name ? cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, name) : NULL;
+    }
 
     /* Elixir: def/defp/defmacro are `call` nodes (so is every in-body call).
      * Gate on the def-macro target text so only definitions push a scope. */
@@ -2768,6 +2772,36 @@ static TSNode nasm_label_probe(TSNode sibling) {
     return nasm_wrapped_label(sibling, 2);
 }
 
+/* GAS: a label is a sibling of the instructions it heads. `.L3:` and `1:` are
+ * jump targets inside a function, so the function is the label before them. */
+static TSNode assembly_label_probe(TSNode sibling) {
+    if (strcmp(ts_node_type(sibling), "label") != 0) {
+        return (TSNode){0};
+    }
+    return cbm_find_child_by_kind(sibling, "ident");
+}
+
+static TSNode assembly_preceding_label(CBMExtractCtx *ctx, TSNode node, WalkState *state) {
+    TSNode parent = ts_node_parent(node);
+    TSNode ident = ts_node_is_null(parent) ? parent
+                                           : flat_preceding_label(&state->flat_lookback[0], parent,
+                                                                  node, assembly_label_probe);
+    while (!ts_node_is_null(ident)) {
+        TSNode label = ts_node_parent(ident);
+        char first = ctx->source[ts_node_start_byte(ident)];
+        if (first != '.' && !(first >= '0' && first <= '9')) {
+            return label;
+        }
+        ident = (TSNode){0};
+        for (TSNode previous = ts_node_prev_named_sibling(label);
+             !ts_node_is_null(previous) && ts_node_is_null(ident);
+             previous = ts_node_prev_named_sibling(previous)) {
+            ident = assembly_label_probe(previous);
+        }
+    }
+    return (TSNode){0};
+}
+
 static TSNode nasm_preceding_label(TSNode node, WalkState *state) {
     TSNode current = node;
     for (int level = 0; level < FLAT_LOOKBACK_LEVELS && !ts_node_is_null(current); level++) {
@@ -2821,6 +2855,9 @@ static bool push_pre_node_scope(CBMExtractCtx *ctx, TSNode node, const CBMLangSp
     TSNode label = {0};
     if (ctx->language == CBM_LANG_NASM && strcmp(ts_node_type(node), "actual_instruction") == 0) {
         label = nasm_preceding_label(node, state);
+    } else if (ctx->language == CBM_LANG_ASSEMBLY &&
+               strcmp(ts_node_type(node), "instruction") == 0) {
+        label = assembly_preceding_label(ctx, node, state);
     } else if (ctx->language == CBM_LANG_OBJECTSCRIPT_ROUTINE) {
         if (strcmp(ts_node_type(node), "tag_statement") == 0) {
             /* A parameterized flat tag owns its header as well as the following

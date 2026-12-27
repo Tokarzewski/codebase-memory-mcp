@@ -1371,6 +1371,9 @@ static const char *luau_var_types[] = {"variable_declaration", NULL};
 static const char *luau_assign_types[] = {"assignment_statement", NULL};
 static const char *luau_module_types[] = {"program", NULL};
 static const char *janet_module_types[] = {"source", NULL};
+/* Every form is a tuple; the def heads are told from calls by their text. */
+static const char *janet_func_types[] = {"par_tup_lit", NULL};
+static const char *janet_call_types[] = {"par_tup_lit", NULL};
 static const char *sway_func_types[] = {"function_item", "closure_expression",
                                         "function_signature_item", NULL};
 static const char *sway_class_types[] = {"struct_item", "enum_item", "trait_item",
@@ -1390,6 +1393,7 @@ static const char *nasm_var_types[] = {"label", NULL};
 static const char *nasm_module_types[] = {"source_file", NULL};
 static const char *assembly_func_types[] = {"label", NULL};
 static const char *assembly_var_types[] = {"label", NULL};
+static const char *assembly_call_types[] = {"instruction", NULL};
 static const char *assembly_module_types[] = {"program", NULL};
 static const char *astro_module_types[] = {"document", NULL};
 static const char *blade_module_types[] = {"document", NULL};
@@ -1565,6 +1569,7 @@ static const char *bitbake_module_types[] = {"source_file", NULL};
 static const char *smali_func_types[] = {"method_definition", NULL};
 static const char *smali_class_types[] = {"class_definition", NULL};
 static const char *smali_field_types[] = {"field_definition", NULL};
+static const char *smali_call_types[] = {"expression", NULL};
 static const char *smali_import_types[] = {"super_directive", "implements_directive", NULL};
 static const char *smali_module_types[] = {"source_file", NULL};
 static const char *tablegen_func_types[] = {"def", "multiclass", "defm", NULL};
@@ -2419,9 +2424,9 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
                        empty_types, NULL, NULL, tree_sitter_luau, NULL},
 
     // CBM_LANG_JANET
-    [CBM_LANG_JANET] = {CBM_LANG_JANET, empty_types, empty_types, empty_types, janet_module_types,
-                        empty_types, empty_types, empty_types, empty_types, empty_types,
-                        empty_types, empty_types, NULL, empty_types, NULL, NULL,
+    [CBM_LANG_JANET] = {CBM_LANG_JANET, janet_func_types, empty_types, empty_types,
+                        janet_module_types, janet_call_types, empty_types, empty_types, empty_types,
+                        empty_types, empty_types, empty_types, NULL, empty_types, NULL, NULL,
                         tree_sitter_janet_simple, NULL},
 
     // CBM_LANG_SWAY
@@ -2438,7 +2443,7 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
 
     // CBM_LANG_ASSEMBLY
     [CBM_LANG_ASSEMBLY] = {CBM_LANG_ASSEMBLY, assembly_func_types, empty_types, empty_types,
-                           assembly_module_types, empty_types, empty_types, empty_types,
+                           assembly_module_types, assembly_call_types, empty_types, empty_types,
                            empty_types, assembly_var_types, empty_types, empty_types, NULL,
                            empty_types, NULL, NULL, tree_sitter_asm, NULL},
 
@@ -2643,7 +2648,7 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
 
     // CBM_LANG_SMALI
     [CBM_LANG_SMALI] = {CBM_LANG_SMALI, smali_func_types, smali_class_types, smali_field_types,
-                        smali_module_types, empty_types, smali_import_types, empty_types,
+                        smali_module_types, smali_call_types, smali_import_types, empty_types,
                         empty_types, empty_types, empty_types, empty_types, NULL, empty_types, NULL,
                         NULL, tree_sitter_smali, NULL},
 

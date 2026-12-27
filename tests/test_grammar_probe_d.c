@@ -1792,6 +1792,220 @@ TEST(probe_wolfram_no_type_nodes) {
  * SUITE wiring
  * ══════════════════════════════════════════════════════════════════ */
 
+/* ══════════════════════════════════════════════════════════════════
+ * Calls between named functions
+ * ══════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+    const char *caller;
+    const char *callee; /* the end of the target's qualified name */
+    int want;
+} GpdCall;
+
+static bool gpd_ends_with(const char *text, const char *end) {
+    size_t n = text ? strlen(text) : 0;
+    size_t m = strlen(end);
+    return n >= m && strcmp(text + n - m, end) == 0;
+}
+
+static int gpd_count_calls(cbm_store_t *store, const char *project, const GpdCall *call) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int found = 0;
+    if (cbm_store_find_edges_by_type(store, project, "CALLS", &edges, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_node_t from = {0};
+        cbm_node_t to = {0};
+        if (cbm_store_find_node_by_id(store, edges[i].source_id, &from) == CBM_STORE_OK) {
+            if (cbm_store_find_node_by_id(store, edges[i].target_id, &to) == CBM_STORE_OK) {
+                found += from.name && strcmp(from.name, call->caller) == 0 &&
+                         gpd_ends_with(to.qualified_name, call->callee);
+                cbm_node_free_fields(&to);
+            }
+            cbm_node_free_fields(&from);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    return found;
+}
+
+/* 0 when every call is there as often as wanted; prints the ones that are not. */
+static int gpd_wrong_calls(const GpdFile *files, int nfiles, const GpdCall *calls, int ncalls) {
+    GpdProj lp;
+    cbm_store_t *store = gpd_index_files(&lp, files, nfiles);
+    int wrong = store ? 0 : 1;
+    for (int i = 0; store && i < ncalls; i++) {
+        int got = gpd_count_calls(store, lp.project, &calls[i]);
+        if (got != calls[i].want) {
+            printf("    %s: %s -> %s: %d, want %d\n", files[0].name, calls[i].caller,
+                   calls[i].callee, got, calls[i].want);
+            wrong++;
+        }
+    }
+    gpd_cleanup(&lp, store);
+    return wrong;
+}
+
+#define GPD_COUNT(array) ((int)(sizeof(array) / sizeof((array)[0])))
+#define GPD_ASSERT_CALLS(files, calls) \
+    ASSERT_EQ(gpd_wrong_calls(files, GPD_COUNT(files), calls, GPD_COUNT(calls)), 0)
+
+/* GAS: a call belongs to the function label before it, not to a local label. */
+TEST(probe_assembly_calls) {
+    const GpdFile files[] = {
+        {"m.s",
+         "	.text\n"
+         "helper:\n"
+         "	ret\n"
+         "run:\n"
+         "	call helper\n"
+         "	ret\n"
+         "loop:\n"
+         "	nop\n"
+         ".L2:\n"
+         "	call helper@PLT\n"
+         "	jne .L2\n"
+         "	# call run\n"
+         "	call *%rax\n"
+         "	ret\n"},
+    };
+    const GpdCall calls[] = {
+        {"run", ".helper", 1},
+        {"loop", ".helper", 1},
+        {".L2", ".helper", 0},
+        {"loop", ".run", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* LLVM IR: a function is stored with its sigil, and so is the callee. */
+TEST(probe_llvm_ir_calls) {
+    const GpdFile files[] = {
+        {"m.ll",
+         "define i32 @helper(i32 %x) {\n"
+         "  ret i32 %x\n"
+         "}\n"
+         "define i32 @run(i32 %x) {\n"
+         "  ; call i32 @run(i32 %x)\n"
+         "  %r = call i32 @helper(i32 %x)\n"
+         "  ret i32 %r\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"@run", ".@helper", 1},
+        {"@run", ".@run", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Smali: an invoke names class and method; the same name of a library class is none. */
+TEST(probe_smali_calls) {
+    const GpdFile files[] = {
+        {"app/Main.smali",
+         ".class public Lapp/Main;\n"
+         ".super Ljava/lang/Object;\n"
+         "\n"
+         ".method public static helper(I)I\n"
+         "    .registers 2\n"
+         "    return p0\n"
+         ".end method\n"
+         "\n"
+         ".method public static run(I)I\n"
+         "    .registers 2\n"
+         "    invoke-static {p0}, Lapp/Main;->helper(I)I\n"
+         "    move-result p0\n"
+         "    return p0\n"
+         ".end method\n"
+         "\n"
+         ".method public static other(I)I\n"
+         "    .registers 2\n"
+         "    invoke-static {p0}, Llib/Tool;->helper(I)I\n"
+         "    move-result p0\n"
+         "    return p0\n"
+         ".end method\n"
+         "\n"
+         ".method public static across(I)I\n"
+         "    .registers 2\n"
+         "    invoke-static {p0}, Lapp/util/B;->a(I)I\n"
+         "    move-result p0\n"
+         "    return p0\n"
+         ".end method\n"},
+        {"app/util/A.smali",
+         ".class public Lapp/util/A;\n"
+         ".super Ljava/lang/Object;\n"
+         "\n"
+         ".method public static a(I)I\n"
+         "    .registers 2\n"
+         "    return p0\n"
+         ".end method\n"},
+        {"app/util/B.smali",
+         ".class public Lapp/util/B;\n"
+         ".super Ljava/lang/Object;\n"
+         "\n"
+         ".method public static a(I)I\n"
+         "    .registers 2\n"
+         "    return p0\n"
+         ".end method\n"},
+    };
+    const GpdCall calls[] = {
+        {"run", ".app.Main.helper", 1},
+        {"other", ".helper", 0},
+        {"across", ".app.util.B.a", 1},
+        {"across", ".app.util.A.a", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Janet: a form whose head is no definition calls its head. */
+TEST(probe_janet_calls) {
+    const GpdFile files[] = {
+        {"lib.janet",
+         "(defn tax [x]\n"
+         "  (+ x 1))\n"},
+        {"main.janet",
+         "(use ./lib)\n"
+         "(defn helper [x]\n"
+         "  (+ x 1))\n"
+         "(defn run [x]\n"
+         "  (helper (tax x)))\n"
+         "(defn note [x]\n"
+         "  '(helper x))\n"},
+    };
+    const GpdCall calls[] = {
+        {"run", ".helper", 1},
+        {"run", ".tax", 1},
+        {"note", ".helper", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Nickel: a function in a record is named by its field; an argument is none. */
+TEST(probe_nickel_record_functions) {
+    const GpdFile files[] = {
+        {"m.ncl",
+         "{\n"
+         "  helper = fun x =>\n"
+         "    x + 1,\n"
+         "  run = fun x =>\n"
+         "    (helper x),\n"
+         "  each = fun xs =>\n"
+         "    (std.array.map (fun x => x) xs),\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"run", ".helper", 1},
+        {"helper", ".run", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 SUITE(grammar_probe_d) {
     /* Agda (.agda) */
     RUN_TEST(probe_agda_function);
@@ -1917,4 +2131,10 @@ SUITE(grammar_probe_d) {
     RUN_TEST(probe_wolfram_set_definition);
     RUN_TEST(probe_wolfram_get_import);
     RUN_TEST(probe_wolfram_no_type_nodes);
+
+    RUN_TEST(probe_assembly_calls);
+    RUN_TEST(probe_llvm_ir_calls);
+    RUN_TEST(probe_smali_calls);
+    RUN_TEST(probe_janet_calls);
+    RUN_TEST(probe_nickel_record_functions);
 }
