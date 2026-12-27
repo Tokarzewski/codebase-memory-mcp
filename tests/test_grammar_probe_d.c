@@ -2157,6 +2157,58 @@ TEST(probe_nickel_record_functions) {
     PASS();
 }
 
+/* Fixed-form Fortran: a comment line starts in column 1 with C or *, and any mark in
+ * column 6 continues the line before. */
+TEST(probe_fortran_fixed_form) {
+    const GpdFile files[] = {
+        {"old.f",
+         "      SUBROUTINE REPORT(N)\n"
+         "C     THE OLD WAY WAS\n"
+         "C     CALL GHOST(N)\n"
+         "*     CALL GHOST(N)\n"
+         "      INTEGER N\n"
+         "      CALL HELPER(N,\n"
+         "     1            N)\n"
+         "      END\n"
+         "      SUBROUTINE HELPER(N, M)\n"
+         "      INTEGER N, M\n"
+         "      N = M\n"
+         "      END\n"
+         "      SUBROUTINE GHOST(N)\n"
+         "      INTEGER N\n"
+         "      END\n"},
+    };
+    const GpdCall calls[] = {
+        {"REPORT", ".HELPER", 1},
+        {"REPORT", ".GHOST", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Free form in a `.F` file: a line that starts with `call` is a call, no comment. */
+TEST(probe_fortran_free_form_in_upper_f) {
+    const GpdFile files[] = {
+        {"new.F",
+         "module m\n"
+         "contains\n"
+         "subroutine report(n)\n"
+         "integer :: n\n"
+         "call helper(n, &\n"
+         "n)\n"
+         "end subroutine\n"
+         "subroutine helper(n, m)\n"
+         "integer :: n, m\n"
+         "end subroutine\n"
+         "end module\n"},
+    };
+    const GpdCall calls[] = {
+        {"report", ".helper", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 SUITE(grammar_probe_d) {
     /* Agda (.agda) */
     RUN_TEST(probe_agda_function);
@@ -2293,4 +2345,6 @@ SUITE(grammar_probe_d) {
     RUN_TEST(probe_smali_calls);
     RUN_TEST(probe_janet_calls);
     RUN_TEST(probe_nickel_record_functions);
+    RUN_TEST(probe_fortran_fixed_form);
+    RUN_TEST(probe_fortran_free_form_in_upper_f);
 }
