@@ -1290,6 +1290,19 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
                     }
                     break;
                 }
+                /* A record field, `area = fun r => ..`: the last name of its path. */
+                if (strcmp(ts_node_type(parent), "field_def") == 0) {
+                    TSNode path = ts_node_child_by_field_name(parent, TS_FIELD("path"));
+                    uint32_t parts = ts_node_is_null(path) ? 0 : ts_node_named_child_count(path);
+                    if (parts > 0) {
+                        TSNode name =
+                            cbm_find_child_by_kind(ts_node_named_child(path, parts - 1), "ident");
+                        if (!ts_node_is_null(name)) {
+                            return name;
+                        }
+                    }
+                    break;
+                }
                 parent = ts_node_parent(parent);
             }
         }
@@ -17573,25 +17586,31 @@ static bool janet_is_def_head(const char *t) {
     return false;
 }
 
-static void extract_janet_def(CBMExtractCtx *ctx, TSNode node) {
-    CBMArena *a = ctx->arena;
-    if (ts_node_named_child_count(node) < 2) {
-        return;
+char *cbm_janet_def_name(CBMArena *a, TSNode node, const char *source, char **head_out) {
+    if (strcmp(ts_node_type(node), "par_tup_lit") != 0 || ts_node_named_child_count(node) < 2) {
+        return NULL;
     }
     TSNode head = ts_node_named_child(node, 0);
-    if (strcmp(ts_node_type(head), "sym_lit") != 0) {
-        return;
+    TSNode name = ts_node_named_child(node, 1);
+    if (strcmp(ts_node_type(head), "sym_lit") != 0 || strcmp(ts_node_type(name), "sym_lit") != 0) {
+        return NULL;
     }
-    char *head_text = cbm_node_text(a, head, ctx->source);
+    char *head_text = cbm_node_text(a, head, source);
     if (!janet_is_def_head(head_text)) {
-        return;
+        return NULL;
     }
-    TSNode name_node = ts_node_named_child(node, 1);
-    if (strcmp(ts_node_type(name_node), "sym_lit") != 0) {
-        return;
+    if (head_out) {
+        *head_out = head_text;
     }
-    char *name = cbm_node_text(a, name_node, ctx->source);
-    if (!name || !name[0]) {
+    char *text = cbm_node_text(a, name, source);
+    return text && text[0] ? text : NULL;
+}
+
+static void extract_janet_def(CBMExtractCtx *ctx, TSNode node) {
+    CBMArena *a = ctx->arena;
+    char *head_text = NULL;
+    char *name = cbm_janet_def_name(a, node, ctx->source, &head_text);
+    if (!name) {
         return;
     }
     bool is_class = strcmp(head_text, "defstruct") == 0 || strcmp(head_text, "deftype") == 0 ||

@@ -590,6 +590,10 @@ bool cbm_suppress_weak_local_binding_call(bool enabled, bool callee_is_locally_b
 /* An element read `level(i)` of a local, in a language that indexes with
  * parentheses (cbm_lang_indexes_with_parens): never a call. */
 bool cbm_suppress_paren_index_call(CBMLanguage lang, bool callee_is_locally_bound);
+/* Smali names the class of every call: a method of that name in any other class,
+ * found by its short name, is not the target. */
+bool cbm_suppress_other_class_call(CBMLanguage lang, const char *callee_name,
+                                   const char *target_qn);
 /* The languages whose CBMCall.callee_is_locally_bound the guard reads: Python
  * (a parameter) and JS/TS/TSX/ArkTS (a parameter, or a local that names no
  * definition). Dart sets the flag for its site hook only. Pure; unit-tested in
